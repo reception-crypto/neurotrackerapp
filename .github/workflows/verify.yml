@@ -72,6 +72,7 @@ jobs:
       - run: node --check disorder_catalog.js
       - run: node --check portal_users.js
       - run: node --check events_store.js
+      - run: node --check patient_passwords.js
       - name: Verify reconciled backend identity
         run: |
           grep -n -E '"version": "0\.11\.0"' package.json
