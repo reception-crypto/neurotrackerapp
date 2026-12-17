@@ -862,7 +862,7 @@ function lockedProfilePage(patientId, destination = 'review', message = '') {
   const directory = patientDirectory(readRows());
   const selected = directory.get(patientId);
   const options = [...directory.values()].sort((a,b) => comparePatientDisplayNames(a.displayName,b.displayName))
-    .map(patient => `<option value="${html(patient.patientId)}" ${patient.patientId === patientId ? 'selected' : ''}>${html(patient.label)}</option>`).join('');
+    .map(patient => `<option value="${html(patient.patientId)}" ${patient.patientId === patientId ? 'selected' : ''}>${html(profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId) ? patient.label : `${patient.displayName} (${patient.supportId}) — locked`)}</option>`).join('');
   return pageShell('Patient profile locked', `<section class="panel"><h2>Password-protected patient profile</h2>
     <p>${html(selected?.displayName || 'Patient')} — enter this patient's profile password to continue.</p>
     ${message ? `<p class="flag">${html(message)}</p>` : ''}
@@ -2250,10 +2250,15 @@ function patientSearchQuery(query) {
   return String(query || '').normalize('NFKC').trim().slice(0, 160);
 }
 
+function searchablePatient(patient) {
+  return profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId)
+    ? patient : { ...patient, email: '' };
+}
+
 function filterPatientsBySearch(patients, query) {
   const q = patientSearchQuery(query);
   return q
-    ? patients.filter(patient => patientMatchesSearch(patient, q))
+    ? patients.filter(patient => patientMatchesSearch(searchablePatient(patient), q))
     : patients;
 }
 
@@ -2261,7 +2266,7 @@ function patientSearchPage(query = '') {
   const rows = readRows();
   const q = String(query || '').normalize('NFKC').trim().slice(0, 160);
   const matches = q
-    ? enrolmentPatients(rows).filter(patient => patientMatchesSearch(patient, q))
+    ? enrolmentPatients(rows).filter(patient => patientMatchesSearch(searchablePatient(patient), q))
     : [];
   const resultRows = matches.map(patient => {
     if (!profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId)) return `<tr><td>${html(patient.displayName)}</td><td>${html(patient.bpPatientId || '—')}</td><td>${html(patient.supportId)}</td><td>—</td><td><a href="/admin?patientId=${encodeURIComponent(patient.patientId)}">Unlock profile</a></td></tr>`;
@@ -2649,9 +2654,9 @@ function enrolmentPage({
     ? String(deviceFilter).trim()
     : '';
   const statusFilteredPatients = enrolmentStatus === 'none'
-    ? allPatients.filter(patient => patient.activeDevices === 0)
+    ? allPatients.filter(patient => profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId) && patient.activeDevices === 0)
     : enrolmentStatus === 'enrolled'
-    ? allPatients.filter(patient => patient.activeDevices > 0)
+    ? allPatients.filter(patient => profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId) && patient.activeDevices > 0)
     : allPatients;
   const patients = filterPatientsBySearch(statusFilteredPatients, q);
   const csrfToken = adminCsrfToken();
@@ -3753,15 +3758,13 @@ app.get('/admin/report.pdf',requirePortalUser,requirePermission('patient_review'
   const selectedPatient=directory.get(selectedId);
   if (!requireProfileAccess(req,res,selectedId)) return;
   const protectedIds = patientPasswords.protectedIds();
+  const reportRows = selectedId ? allRows.filter(row => patientKey(row) === selectedId) : allRows.filter(row => !protectedIds.has(patientKey(row)));
   const selectedDisorderId=resolveDisorderKey(
-    allRows,
+    reportRows,
     req.query.disorderId,
     req.query.disorder,
   );
-  const rows=allRows.filter(r=>
-    (selectedId ? patientKey(r)===selectedId : !protectedIds.has(patientKey(r)))&&
-    rowHasDisorder(r,selectedDisorderId)
-  );
+  const rows=reportRows.filter(r=>rowHasDisorder(r,selectedDisorderId));
   const doc=new PDFDocument({margin:48});
   res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition','inline; filename="neurosol-clinical-report.pdf"');doc.pipe(res);
   doc.fontSize(20).text('NeuroSol Clinical Report');doc.moveDown();
@@ -3770,7 +3773,7 @@ app.get('/admin/report.pdf',requirePortalUser,requirePermission('patient_review'
     doc.text(`BP Patient ID: ${selectedPatient.bpPatientId}`);
   }
   if (selectedPatient) doc.text(`Support ID: ${selectedPatient.supportId}`);
-  doc.text(`Disorder: ${disorderLabel(allRows,selectedDisorderId)||'All'}`);doc.text(`Generated: ${new Date().toLocaleString('en-AU')}`);doc.moveDown();
+  doc.text(`Disorder: ${disorderLabel(reportRows,selectedDisorderId)||'All'}`);doc.text(`Generated: ${new Date().toLocaleString('en-AU')}`);doc.moveDown();
   const dates=unique(rows,'Date');doc.text(`Date range: ${dates[0]||'-'} to ${dates[dates.length-1]||'-'}`);doc.text(`Submission rows: ${rows.length}`);doc.moveDown();
   unique(rows,'Symptom').forEach(sym=>{const vals=rows.filter(r=>r.Symptom===sym).map(r=>r.ScoreNumber);doc.text(`${sym}: mean ${round1(mean(vals))}/10, range ${Math.min(...vals)}–${Math.max(...vals)}`)});
   const wellness=[...new Map(rows.filter(r=>r.WellnessNumber>0).map(r=>[`${patientKey(r)}|${r.Date}`,r.WellnessNumber])).values()];doc.moveDown().text(`Average wellness: ${round1(mean(wellness))}%`);
@@ -3882,7 +3885,7 @@ app.get('/admin',requirePortalUser,requirePermission('patient_review'),(req,res)
     ? `<div class="notice"><strong>No diary entries yet.</strong> This patient is enrolled and can be reviewed here as soon as their first symptom diary submission reaches the clinic.</div>`
     : '';
   const disorderOptionsHtml=assignedDisorders.map(item=>`<option value="${html(item.id)}" ${item.id===disorderId?'selected':''}>${html(item.displayName)}</option>`).join('');
-  const patientOptions=patients.map(patient=>`<option value="${html(patient.patientId)}" ${patient.patientId===patientId?'selected':''}>${html(patient.label)}</option>`).join('');
+  const patientOptions=patients.map(patient=>`<option value="${html(patient.patientId)}" ${patient.patientId===patientId?'selected':''}>${html(profileUnlocked(req,patient.patientId) ? patient.label : `${patient.displayName} (${patient.supportId}) — locked`)}</option>`).join('');
   const additionalTrendOptions=[...allowedMetrics].filter(candidate=>candidate!==metric).map(candidate=>`<label class="trend-option"><input type="checkbox" name="layer" value="${html(candidate)}" ${trendMetrics.includes(candidate)?'checked':''}><span>${html(metricLabel(candidate))}</span></label>`).join('');
   const mixedTrendAxes=trendMetrics.includes('wellness')&&trendMetrics.some(candidate=>candidate!=='wellness');
   const trendLegend=trendLayers.map(layer=>`<span><i class="swatch" style="background:${layer.colour}"></i>${html(layer.label)} (${layer.metric==='wellness'?'%, left axis':`/10, ${mixedTrendAxes?'right':'left'} axis`})${layer.series.length?'':' — no data in period'}</span>`).join('');
