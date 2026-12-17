@@ -353,3 +353,34 @@ the fixed synthetic Migraine profile. Never use real patient information.
 In Patient Review, select the patient and use **Delete entry** in the Events table. Confirm the deletion when prompted. This requires both Patient Review and Manage Patients permissions (administrators have access). The server verifies the patient/entry pair and CSRF token before deleting. Event definitions, assignments and other entries remain intact; availability and once-per-day checks are recalculated from the remaining history. Deleted entries cannot be restored through the portal.
 
 The mobile homepage now requires an explicit **Confirm Event** action after an Event is tapped (and after choosing an occurrence time for timed Events). Cancel or dismiss the dialog to leave the Event unrecorded. Build and distribute the updated Flutter app to enable this behaviour on phones; deploy the updated backend for portal deletion.
+
+
+## Optional clinician patient-profile passwords
+
+Existing and newly enrolled patients are unprotected by default. The protected
+system administrator can set, change or remove an individual password from
+Patient Review. Passwords are separate from clinician login and mobile-device
+enrolment. Once protection is set, even the administrator must unlock that
+patient before changing or removing the password.
+
+- Passwords must be 8–128 characters. The server stores salted scrypt hashes in
+  the configured DATA_DIR's patient_profile_passwords.json, never plaintext.
+- An unlock lasts 15 minutes and is bound to the patient and clinician
+  credential. Unlocking another protected patient replaces the browser cookie.
+  The Lock profile now button clears the cookie.
+- Five failed attempts for a patient trigger a temporary rate limit. Attempt
+  counters are process-local; the persistent password hashes survive restarts.
+- Locked patients remain discoverable by name and clinic identifiers, but
+  clinical records, individual PDF reports and enrolment details require an
+  unlock. Protected patients are excluded from bulk CSV, cohort reports and
+  population analytics, even while individually unlocked.
+- Mobile submission, mobile diary history and device credentials are unchanged.
+  This is portal access control, not encryption of stored clinical records.
+- Back up the password file with the rest of DATA_DIR and restrict its filesystem
+  access. Do not delete it to recover a forgotten password. There is no portal
+  bypass or automated password recovery. Reverting to a backend that predates
+  this feature removes enforcement; do not roll back while relying on these
+  locks without an equivalent restriction.
+
+Run the backend test suite with `npm test` before deployment. The existing
+offline deployment pack includes the password module.
