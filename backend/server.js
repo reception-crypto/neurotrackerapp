@@ -35,6 +35,7 @@ const {
 const { createProfileRequestStore } = require('./profile_requests');
 const { createEnrolmentMailer } = require('./enrolment_mailer');
 const { createEventsStore } = require('./events_store');
+const { createPatientPasswordStore, cookieName, unlockLifetimeMs } = require('./patient_passwords');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -86,6 +87,7 @@ const identityStore = createIdentityStore({
   disorderCatalog,
 });
 const portalUserStore = createPortalUserStore({ dataDir });
+const patientPasswords = createPatientPasswordStore({ dataDir, secret: identitySecret });
 const profileRequestStore = createProfileRequestStore({ dataDir });
 const eventsStore = createEventsStore({ dataDir });
 const enrolmentMailer = createEnrolmentMailer();
@@ -833,6 +835,67 @@ function requirePortalUser(req, res, next) {
   req.portalUser = portalUser;
   securePortalResponse(res);
   next();
+}
+
+function profileToken(req) {
+  return String(req.headers.cookie || '').split(';')
+    .map(value => value.trim())
+    .find(value => value.startsWith(cookieName + '='))?.slice(cookieName.length + 1) || '';
+}
+
+function profileUnlocked(req, patientId) {
+  return patientPasswords.unlocked(patientId, req?.get('authorization') || '', req ? profileToken(req) : '');
+}
+
+function profileCookieOptions(req) {
+  return { httpOnly: true, sameSite: 'strict', secure: req.secure || process.env.NODE_ENV === 'production', path: '/admin' };
+}
+
+function profileTarget(patientId, destination) {
+  return destination === 'enrolments'
+    ? '/admin/enrolments?editPatientId=' + encodeURIComponent(patientId)
+    : '/admin?patientId=' + encodeURIComponent(patientId);
+}
+
+function lockedProfilePage(patientId, destination = 'review', message = '') {
+  const target = profileTarget(patientId, destination);
+  const directory = patientDirectory(readRows());
+  const selected = directory.get(patientId);
+  const options = [...directory.values()].sort((a,b) => comparePatientDisplayNames(a.displayName,b.displayName))
+    .map(patient => `<option value="${html(patient.patientId)}" ${patient.patientId === patientId ? 'selected' : ''}>${html(profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId) ? patient.label : `${patient.displayName} (${patient.supportId}) — locked`)}</option>`).join('');
+  return pageShell('Patient profile locked', `<section class="panel"><h2>Password-protected patient profile</h2>
+    <p>${html(selected?.displayName || 'Patient')} — enter this patient's profile password to continue.</p>
+    ${message ? `<p class="flag">${html(message)}</p>` : ''}
+    <form method="post" action="/admin/profile-unlock" class="toolbar">
+      <input type="hidden" name="csrfToken" value="${adminCsrfToken()}">
+      <input type="hidden" name="patientId" value="${html(patientId)}">
+      <input type="hidden" name="destination" value="${html(destination)}">
+      <div class="field"><label for="profile-password">Profile password</label><input id="profile-password" type="password" name="password" maxlength="128" autocomplete="off" required autofocus></div>
+      <button type="submit">Unlock profile</button>
+    </form><p class="muted">Access expires after 15 minutes or when another protected profile is unlocked.</p>
+    <a href="${html(target)}">Retry profile</a>
+    </section><section class="panel"><h2>Choose another patient</h2>
+    <form method="get" action="${destination === 'enrolments' ? '/admin/enrolments' : '/admin'}" class="toolbar"><div class="field"><label>Patient</label>
+    <select name="${destination === 'enrolments' ? 'editPatientId' : 'patientId'}">${options}</select></div><button type="submit">Open</button></form></section>`);
+}
+
+function requireProfileAccess(req, res, patientId, destination = 'review') {
+  if (!patientId || profileUnlocked(req, patientId)) return true;
+  res.status(403).send(lockedProfilePage(patientId, destination));
+  return false;
+}
+
+function profilePasswordPanel(req, patientId) {
+  if (!patientId) return '';
+  const protectedProfile = patientPasswords.protectedIds().has(patientId);
+  const hidden = `<input type="hidden" name="csrfToken" value="${adminCsrfToken()}"><input type="hidden" name="patientId" value="${html(patientId)}">`;
+  const controls = req.portalUser.isAdmin ? `<form method="post" action="/admin/profile-password" class="toolbar">
+    ${hidden}<div class="field"><label>New profile password (8–128 characters)</label><input type="password" name="password" minlength="8" maxlength="128" autocomplete="new-password" required></div>
+    <div class="field"><label>Confirm password</label><input type="password" name="confirmation" minlength="8" maxlength="128" autocomplete="new-password" required></div>
+    <button name="action" value="set" type="submit">${protectedProfile ? 'Change password' : 'Set password'}</button></form>
+    ${protectedProfile ? `<form method="post" action="/admin/profile-password" onsubmit="return confirm('Remove this patient’s profile password?')">${hidden}<button class="danger" name="action" value="remove" type="submit">Remove password</button></form>` : ''}` : '';
+  return `<section class="panel"><h2>Profile password</h2><p>${protectedProfile ? 'Password protection enabled.' : 'No profile password set.'}</p>
+    ${protectedProfile ? `<form method="post" action="/admin/profile-lock">${hidden}<button type="submit">Lock profile now</button></form>` : ''}${controls}</section>`;
 }
 
 function requirePermission(permission) {
@@ -2187,10 +2250,15 @@ function patientSearchQuery(query) {
   return String(query || '').normalize('NFKC').trim().slice(0, 160);
 }
 
+function searchablePatient(patient) {
+  return profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId)
+    ? patient : { ...patient, email: '' };
+}
+
 function filterPatientsBySearch(patients, query) {
   const q = patientSearchQuery(query);
   return q
-    ? patients.filter(patient => patientMatchesSearch(patient, q))
+    ? patients.filter(patient => patientMatchesSearch(searchablePatient(patient), q))
     : patients;
 }
 
@@ -2198,9 +2266,10 @@ function patientSearchPage(query = '') {
   const rows = readRows();
   const q = String(query || '').normalize('NFKC').trim().slice(0, 160);
   const matches = q
-    ? enrolmentPatients(rows).filter(patient => patientMatchesSearch(patient, q))
+    ? enrolmentPatients(rows).filter(patient => patientMatchesSearch(searchablePatient(patient), q))
     : [];
   const resultRows = matches.map(patient => {
+    if (!profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId)) return `<tr><td>${html(patient.displayName)}</td><td>${html(patient.bpPatientId || '—')}</td><td>${html(patient.supportId)}</td><td>—</td><td><a href="/admin?patientId=${encodeURIComponent(patient.patientId)}">Unlock profile</a></td></tr>`;
     const hasCheckIns = rows.some(row => patientKey(row) === patient.patientId);
     const actions = [
       hasCheckIns
@@ -2585,14 +2654,14 @@ function enrolmentPage({
     ? String(deviceFilter).trim()
     : '';
   const statusFilteredPatients = enrolmentStatus === 'none'
-    ? allPatients.filter(patient => patient.activeDevices === 0)
+    ? allPatients.filter(patient => profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId) && patient.activeDevices === 0)
     : enrolmentStatus === 'enrolled'
-    ? allPatients.filter(patient => patient.activeDevices > 0)
+    ? allPatients.filter(patient => profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId) && patient.activeDevices > 0)
     : allPatients;
   const patients = filterPatientsBySearch(statusFilteredPatients, q);
   const csrfToken = adminCsrfToken();
   const editPatient = allPatients.find(
-    patient => patient.patientId === editPatientId && !patient.quarantinedAt,
+    patient => patient.patientId === editPatientId && !patient.quarantinedAt && profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId),
   ) || null;
   const profileRequest = editPatient
     ? null
@@ -2608,6 +2677,7 @@ function enrolmentPage({
   const errorNotice = error ? `<div class="notice" style="border-color:#b91c1c;background:#fef2f2"><strong>${html(error)}</strong></div>` : '';
   const messageNotice = message ? `<div class="notice" style="border-color:#047857;background:#ecfdf5"><strong>${html(message)}</strong></div>` : '';
   const patientRows = patients.map(patient => {
+    if (!profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId)) return `<tr><td>${html(patient.displayName)}</td><td>—</td><td>${html(patient.bpPatientId || '—')}</td><td>${html(patient.supportId)}</td><td>Locked profile</td><td>—</td><td><a href="/admin/enrolments?editPatientId=${encodeURIComponent(patient.patientId)}">Unlock profile</a></td></tr>`;
     const status = patient.quarantinedAt
       ? '<strong class="flag">QUARANTINED IDENTITY COLLISION</strong>'
       : patient.recoveredFrom
@@ -2693,7 +2763,7 @@ function enrolmentRecoveryPage({ error = '', recovered = null } = {}) {
   const originalCodes = Object.values(snapshot.enrolmentCodes)
     .filter(record => !record.incidentRecovery);
   const affectedRows = Object.values(snapshot.patients)
-    .filter(patient => patient && !patient.reviewIdentity)
+    .filter(patient => patient && !patient.reviewIdentity && profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId))
     .map(patient => {
       const records = originalCodes.filter(
         record => record.patientId === patient.patientId,
@@ -3026,7 +3096,47 @@ app.post('/admin/disorders/set-symptoms',requirePortalUser,requirePermission('di
   }
 });
 
-app.get('/admin/export.csv',requirePortalUser,requirePermission('csv_export'),(req,res)=>res.download(csvPath,'neurosol_symptom_entries.csv'));
+app.post('/admin/profile-unlock', requirePortalUser, requireAdminCsrf, (req,res)=>{
+  const destination = req.body.destination === 'enrolments' ? 'enrolments' : 'review';
+  const permission = destination === 'enrolments' ? 'enrolments' : 'patient_review';
+  if (!req.portalUser.isAdmin && !req.portalUser.permissions.includes(permission)) return res.status(403).send('Access denied.');
+  const patientId = String(req.body.patientId || '').trim();
+  if (!patientDirectory(readRows()).has(patientId)) return res.status(404).send('Patient not found.');
+  const result = patientPasswords.unlock(patientId, req.get('authorization') || '', req.body.password);
+  if (result.status === 'unprotected') return res.redirect(303, profileTarget(patientId,destination));
+  if (result.status !== 'ok') return res.status(result.status === 'rate_limited' ? 429 : 403)
+    .send(lockedProfilePage(patientId,destination,result.status === 'rate_limited' ? 'Too many attempts. Try again in 15 minutes.' : 'Incorrect profile password.'));
+  res.cookie(cookieName, result.token, { ...profileCookieOptions(req), maxAge: unlockLifetimeMs });
+  res.redirect(303,profileTarget(patientId,destination));
+});
+
+app.post('/admin/profile-password', requirePortalUser, requireSystemAdmin, requireAdminCsrf, (req,res)=>{
+  const patientId = String(req.body.patientId || '').trim();
+  if (!patientDirectory(readRows()).has(patientId)) return res.status(404).send('Patient not found.');
+  if (!requireProfileAccess(req,res,patientId)) return;
+  if (req.body.action === 'remove') patientPasswords.remove(patientId);
+  else if (req.body.action === 'set') {
+    if (req.body.password !== req.body.confirmation) return res.status(400).send('Passwords do not match.');
+    try { patientPasswords.set(patientId,req.body.password); }
+    catch (error) { if (error.message === 'Use a password of 8–128 characters.') return res.status(400).send(error.message); throw error; }
+  } else return res.status(400).send('Invalid password action.');
+  res.clearCookie(cookieName,profileCookieOptions(req));
+  res.redirect(303,profileTarget(patientId,'review'));
+});
+
+app.post('/admin/profile-lock', requirePortalUser, requireAdminCsrf, (req,res)=>{
+  const patientId = String(req.body.patientId || '').trim();
+  const destination = req.body.destination === 'enrolments' ? 'enrolments' : 'review';
+  res.clearCookie(cookieName,profileCookieOptions(req));
+  res.redirect(303,profileTarget(patientId,destination));
+});
+
+app.get('/admin/export.csv',requirePortalUser,requirePermission('csv_export'),(req,res)=>{
+  const locked = patientPasswords.protectedIds();
+  if (!locked.size) return res.download(csvPath,'neurosol_symptom_entries.csv');
+  res.attachment('neurosol_symptom_entries.csv').type('text/csv')
+    .send(serialiseNormalisedRows(readRows().filter(row => !locked.has(patientKey(row)))));
+});
 
 app.get('/admin/patient-search',requirePortalUser,requirePermission('patient_review'),(req,res)=>{
   res.send(patientSearchPage(req.query.q));
@@ -3048,6 +3158,7 @@ app.get('/admin/events', requirePortalUser, requirePermission('enrolments'), (re
 app.post('/admin/events/entries/delete', requirePortalUser,
   requirePermission('patient_review'), requirePermission('manage_patients'), requireAdminCsrf, (req, res) => {
     const patientId = String(req.body.patientId || '');
+    if (!requireProfileAccess(req,res,patientId,'review')) return;
     const entryId = String(req.body.entryId || '');
     if (!patientId || !entryId) return res.status(400).send('Patient and Event entry are required.');
     if (!eventsStore.removeEntry(patientId, entryId)) return res.status(404).send('Event entry not found.');
@@ -3068,6 +3179,7 @@ app.post('/admin/events/active', requirePortalUser, requirePermission('enrolment
 app.post('/admin/enrolments/events', requirePortalUser, requirePermission('enrolments'), requireAdminCsrf, (req, res) => {
   try {
     const patientId = String(req.body.patientId || '');
+    if (!requireProfileAccess(req,res,patientId,'enrolments')) return;
     const patient = identityStore.snapshot().patients[patientId];
     if (!patient || patient.quarantinedAt || patient.reviewIdentity) throw new Error('Patient unavailable.');
     eventsStore.assign(patientId, values(req.body.eventIds));
@@ -3076,6 +3188,7 @@ app.post('/admin/enrolments/events', requirePortalUser, requirePermission('enrol
 });
 
 app.get('/admin/enrolments',requirePortalUser,requirePermission('enrolments'),(req,res)=>{
+  if (!requireProfileAccess(req,res,String(req.query.editPatientId || '').trim(),'enrolments')) return;
   res.send(enrolmentPage({
     editPatientId: String(req.query.editPatientId || '').trim(),
     profileRequestId: String(req.query.profileRequestId || '').trim(),
@@ -3106,6 +3219,9 @@ app.post(
       }));
     }
     try {
+      const originalHash = crypto.createHmac('sha256', identitySecret).update('enrolment-code:' + normaliseCode(req.body.originalCode)).digest('hex');
+      const sourceId = identityStore.snapshot().enrolmentCodes[originalHash]?.patientId;
+      if (!requireProfileAccess(req,res,sourceId,'enrolments')) return;
       const recovered = identityStore.recoverCollidedEnrolment({
         originalCode: req.body.originalCode,
         displayName: req.body.displayName,
@@ -3126,6 +3242,7 @@ app.post('/admin/enrolments/save-profile',requirePortalUser,requirePermission('e
     Number(req.body.schemaVersion) === 3;
   try {
     const patientId = String(req.body.patientId || '').trim();
+    if (!requireProfileAccess(req,res,patientId,'enrolments')) return;
     const formMode = String(req.body.formMode || '').trim();
     const profileRequestId = String(req.body.profileRequestId || '').trim();
     const profileRequest = profileRequestId
@@ -3326,6 +3443,7 @@ app.post('/admin/enrolments/dismiss-request',requirePortalUser,requirePermission
 app.post('/admin/enrolments/issue',requirePortalUser,requirePermission('enrolments'),requireAdminCsrf,(req,res)=>{
   try {
     const patientId = String(req.body.patientId || '').trim();
+    if (!requireProfileAccess(req,res,patientId,'enrolments')) return;
     const patient = identityStore.snapshot().patients[patientId];
     if (!patient) throw new Error('The patient identity was not found.');
     const issued = identityStore.issueEnrolmentCode({
@@ -3348,6 +3466,7 @@ app.post('/admin/enrolments/email-pack',requirePortalUser,requirePermission('enr
       throw new Error('Automatic enrolment email is not configured.');
     }
     const patientId = String(req.body.patientId || '').trim();
+    if (!requireProfileAccess(req,res,patientId,'enrolments')) return;
     patient = identityStore.snapshot().patients[patientId];
     if (!patient) throw new Error('The patient identity was not found.');
     if (!patient.email) {
@@ -3387,6 +3506,7 @@ app.post('/admin/enrolments/email-pack',requirePortalUser,requirePermission('enr
 
 app.post('/admin/enrolments/revoke',requirePortalUser,requirePermission('enrolments'),requireAdminCsrf,(req,res)=>{
   const patientId = String(req.body.patientId || '').trim();
+    if (!requireProfileAccess(req,res,patientId,'enrolments')) return;
   const revoked = identityStore.revokePatientDevices(patientId);
   res.send(enrolmentPage({
     error: revoked
@@ -3401,6 +3521,7 @@ function patientManagementPage({ error = '', message = '', query = '' } = {}) {
   const patients = filterPatientsBySearch(enrolmentPatients(rows), q);
   const csrfToken = adminCsrfToken();
   const tableRows = patients.map(patient => {
+    if (!profileUnlocked(portalRequestContext.getStore()?.req,patient.patientId)) return `<tr><td>${html(patient.displayName)}</td><td>${html(patient.bpPatientId || '—')}</td><td>${html(patient.supportId)}</td><td>—</td><td>Locked profile</td></tr>`;
     const patientRows = rows.filter(row => patientKey(row) === patient.patientId);
     const submissions = new Set(patientRows.map(row =>
       row.SubmissionId || `${row.Date}|${row.Time}`
@@ -3448,6 +3569,7 @@ app.get('/admin/patients',requirePortalUser,requirePermission('manage_patients')
 
 app.post('/admin/patients/delete',requirePortalUser,requirePermission('manage_patients'),requireAdminCsrf,(req,res)=>{
   const patientId = String(req.body.patientId || '').trim();
+    if (!requireProfileAccess(req,res,patientId,'review')) return;
   const rows = readRows();
   const storedPatient = identityStore.snapshot().patients[patientId];
   const recordedPatient = patientId && !patientId.startsWith('legacy:')
@@ -3503,6 +3625,7 @@ app.post('/admin/patients/delete',requirePortalUser,requirePermission('manage_pa
     }
     writeCsvAtomically(retainedRows);
     eventsStore.removePatient(patientId);
+    patientPasswords.remove(patientId);
     return res.send(patientManagementPage({
       message: `${patient.displayName} was deleted. ${removedRows} submitted row(s), ${deleted.devices} device credential(s), and ${deleted.codes} enrolment code(s) were removed. Backup: ${path.basename(csvBackup)}.`,
     }));
@@ -3633,15 +3756,15 @@ app.get('/admin/report.pdf',requirePortalUser,requirePermission('patient_review'
     : '';
   const directory=patientDirectory(allRows);
   const selectedPatient=directory.get(selectedId);
+  if (!requireProfileAccess(req,res,selectedId)) return;
+  const protectedIds = patientPasswords.protectedIds();
+  const reportRows = selectedId ? allRows.filter(row => patientKey(row) === selectedId) : allRows.filter(row => !protectedIds.has(patientKey(row)));
   const selectedDisorderId=resolveDisorderKey(
-    allRows,
+    reportRows,
     req.query.disorderId,
     req.query.disorder,
   );
-  const rows=allRows.filter(r=>
-    (!selectedId||patientKey(r)===selectedId)&&
-    rowHasDisorder(r,selectedDisorderId)
-  );
+  const rows=reportRows.filter(r=>rowHasDisorder(r,selectedDisorderId));
   const doc=new PDFDocument({margin:48});
   res.setHeader('Content-Type','application/pdf');res.setHeader('Content-Disposition','inline; filename="neurosol-clinical-report.pdf"');doc.pipe(res);
   doc.fontSize(20).text('NeuroSol Clinical Report');doc.moveDown();
@@ -3650,7 +3773,7 @@ app.get('/admin/report.pdf',requirePortalUser,requirePermission('patient_review'
     doc.text(`BP Patient ID: ${selectedPatient.bpPatientId}`);
   }
   if (selectedPatient) doc.text(`Support ID: ${selectedPatient.supportId}`);
-  doc.text(`Disorder: ${disorderLabel(allRows,selectedDisorderId)||'All'}`);doc.text(`Generated: ${new Date().toLocaleString('en-AU')}`);doc.moveDown();
+  doc.text(`Disorder: ${disorderLabel(reportRows,selectedDisorderId)||'All'}`);doc.text(`Generated: ${new Date().toLocaleString('en-AU')}`);doc.moveDown();
   const dates=unique(rows,'Date');doc.text(`Date range: ${dates[0]||'-'} to ${dates[dates.length-1]||'-'}`);doc.text(`Submission rows: ${rows.length}`);doc.moveDown();
   unique(rows,'Symptom').forEach(sym=>{const vals=rows.filter(r=>r.Symptom===sym).map(r=>r.ScoreNumber);doc.text(`${sym}: mean ${round1(mean(vals))}/10, range ${Math.min(...vals)}–${Math.max(...vals)}`)});
   const wellness=[...new Map(rows.filter(r=>r.WellnessNumber>0).map(r=>[`${patientKey(r)}|${r.Date}`,r.WellnessNumber])).values()];doc.moveDown().text(`Average wellness: ${round1(mean(wellness))}%`);
@@ -3714,6 +3837,7 @@ app.get('/admin',requirePortalUser,requirePermission('patient_review'),(req,res)
     patientId=patients[0]?.patientId||'';
   }
   const selectedPatient=directory.get(patientId);
+  if (!requireProfileAccess(req,res,patientId)) return;
   const patientRows=rows.filter(row=>patientKey(row)===patientId);
   const assigned=assignedProfileSelections(
     identityStore.snapshot().patients[patientId] || selectedPatient,
@@ -3761,7 +3885,7 @@ app.get('/admin',requirePortalUser,requirePermission('patient_review'),(req,res)
     ? `<div class="notice"><strong>No diary entries yet.</strong> This patient is enrolled and can be reviewed here as soon as their first symptom diary submission reaches the clinic.</div>`
     : '';
   const disorderOptionsHtml=assignedDisorders.map(item=>`<option value="${html(item.id)}" ${item.id===disorderId?'selected':''}>${html(item.displayName)}</option>`).join('');
-  const patientOptions=patients.map(patient=>`<option value="${html(patient.patientId)}" ${patient.patientId===patientId?'selected':''}>${html(patient.label)}</option>`).join('');
+  const patientOptions=patients.map(patient=>`<option value="${html(patient.patientId)}" ${patient.patientId===patientId?'selected':''}>${html(profileUnlocked(req,patient.patientId) ? patient.label : `${patient.displayName} (${patient.supportId}) — locked`)}</option>`).join('');
   const additionalTrendOptions=[...allowedMetrics].filter(candidate=>candidate!==metric).map(candidate=>`<label class="trend-option"><input type="checkbox" name="layer" value="${html(candidate)}" ${trendMetrics.includes(candidate)?'checked':''}><span>${html(metricLabel(candidate))}</span></label>`).join('');
   const mixedTrendAxes=trendMetrics.includes('wellness')&&trendMetrics.some(candidate=>candidate!=='wellness');
   const trendLegend=trendLayers.map(layer=>`<span><i class="swatch" style="background:${layer.colour}"></i>${html(layer.label)} (${layer.metric==='wellness'?'%, left axis':`/10, ${mixedTrendAxes?'right':'left'} axis`})${layer.series.length?'':' — no data in period'}</span>`).join('');
@@ -3779,11 +3903,12 @@ app.get('/admin',requirePortalUser,requirePermission('patient_review'),(req,res)
   <section class="panel"><h2>${html(metricLabel(metric))} daily calendar</h2><p class="muted">Each box is one day. Marker size reflects the recorded value; hover over a day for the exact score.</p>${renderMetricCalendar(filtered,metric,reviewDays)}</section>
   <section class="panel"><h2>Events</h2><p><a href="/admin?${html(timesUrl.toString())}">${showEventTimes ? 'Hide event times' : 'Show event times'}</a></p><div class="table-wrap"><table><thead><tr><th>Date</th><th>Event</th>${showEventTimes ? '<th>Reported occurrence</th><th>Submitted</th>' : ''}${canDeleteEvents ? '<th>Actions</th>' : ''}</tr></thead><tbody>${eventRows || `<tr><td colspan="${(showEventTimes ? 4 : 2) + (canDeleteEvents ? 1 : 0)}">No Events recorded.</td></tr>`}</tbody></table></div></section>
   <section class="panel"><div style="display:flex;justify-content:space-between;align-items:center"><div><h2>Clinical record</h2><p class="muted">${html(symptoms.join(', '))}</p></div>${noDiaryEntries?'':`<a class="button" style="width:auto" target="_blank" href="/admin/report.pdf?patientId=${encodeURIComponent(patientId)}&disorderId=${encodeURIComponent(disorderId)}">Generate PDF</a>`}</div><div class="table-wrap"><table><thead><tr><th>Date</th><th>Time</th><th>Track</th><th>Disorder</th><th>Symptom</th><th>Score</th><th>Wellness</th></tr></thead><tbody>${latest.length?latest.map(r=>`<tr><td>${html(r.Date)}</td><td>${html(r.Time)}</td><td>${html(r.Track)}</td><td>${html(rowDisorderLabel(r))}</td><td>${html(r.Symptom)}</td><td>${r.ScoreNumber}</td><td>${r.WellnessNumber}%</td></tr>`).join(''):'<tr><td colspan="7">No diary entries have been received for this patient.</td></tr>'}</tbody></table></div></section>`;
-  res.send(pageShell('Patient review',body));
+  res.send(pageShell('Patient review',body + profilePasswordPanel(req,patientId)));
 });
 
 app.get('/admin/population',requirePortalUser,requirePermission('population_analytics'),(req,res)=>{
-  const rows=readRows(), directory=patientDirectory(rows), disorders=disorderChoices(rows);
+  const protectedIds = patientPasswords.protectedIds();
+  const rows=readRows().filter(row => !protectedIds.has(patientKey(row))), directory=patientDirectory(rows), disorders=disorderChoices(rows);
   const disorderId=resolveDisorderKey(rows,req.query.disorderId,req.query.disorder)||disorders[0]?.id||'', metric=req.query.metric==='symptom'?'symptom':'wellness';
   const disorder=disorderLabel(rows,disorderId);
   const aggregation=['daily','weekly','fortnightly','monthly'].includes(req.query.aggregation)?req.query.aggregation:'weekly';
@@ -3811,7 +3936,7 @@ app.get('/admin/population',requirePortalUser,requirePermission('population_anal
   <section class="panel"><h2>Patient overlay</h2><p class="muted">Select up to 10 patients for a legible comparison. The first 10 are shown by default.</p><div class="patient-list" id="patientList">${patientChecks}</div><div style="display:flex;gap:8px;margin:10px 0 16px"><button style="width:auto" onclick="selectFirstTen()">First 10</button><button class="button secondary" style="width:auto" onclick="clearPatients()">Clear</button></div>${svgChart(overlay,metric,aggregation,'overlay')}</section>
   <section class="panel"><h2>Outliers and response status</h2><p class="muted">Outliers compare each patient's latest aggregated value with the latest cohort mean. Threshold: ${threshold}${metric==='wellness'?' percentage points':' score points'}.</p><div class="table-wrap"><table><thead><tr><th>Patient</th><th>Status</th><th>Latest</th><th>Deviation</th><th>Flag</th></tr></thead><tbody>${deviations.map(x=>`<tr><td>${html(x.label)}</td><td class="${x.status==='Improving'?'good':x.status==='Deteriorating'?'flag':''}">${x.status}</td><td>${x.latest}${metric==='wellness'?'%':'/10'}</td><td>${x.deviation>0?'+':''}${x.deviation}</td><td class="${Math.abs(x.deviation)>=threshold?'flag':''}">${Math.abs(x.deviation)>=threshold?'Cohort outlier':'Within range'}</td></tr>`).join('')}</tbody></table></div></section>
   <script>function applyFilters(){const f=document.getElementById('filters');const q=new URLSearchParams(new FormData(f));const checked=[...document.querySelectorAll('#patientList input:checked')].slice(0,10).map(x=>x.value);if(checked.length)q.set('patients',checked.join('|'));location.href='/admin/population?'+q.toString()}function clearPatients(){document.querySelectorAll('#patientList input').forEach(x=>x.checked=false)}function selectFirstTen(){[...document.querySelectorAll('#patientList input')].forEach((x,i)=>x.checked=i<10)}</script>`;
-  res.send(pageShell('Population analytics',body));
+  res.send(pageShell('Population analytics', (protectedIds.size ? '<div class="notice">Password-protected patient records are excluded from population analytics and bulk CSV exports.</div>' : '') + body));
 });
 
 if (require.main === module) {

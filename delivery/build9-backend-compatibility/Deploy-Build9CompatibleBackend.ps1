@@ -231,6 +231,7 @@ foreach ($sourceFile in @(
     'enrolment_mailer.js',
     'events_store.js',
     'portal_users.js',
+    'patient_passwords.js',
     'profile_requests.js'
 )) {
     $sourcePath = Join-Path $payloadPath $sourceFile
@@ -259,6 +260,7 @@ $managedFiles = @(
     'package.json',
     'package-lock.json',
     'portal_users.js',
+    'patient_passwords.js',
     'profile_requests.js',
     'README.md',
     '.env.example',

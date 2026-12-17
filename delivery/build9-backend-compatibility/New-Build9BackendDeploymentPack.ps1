@@ -171,6 +171,7 @@ $backendFiles = @(
     'package-lock.json',
     'package.json',
     'portal_users.js',
+    'patient_passwords.js',
     'profile_requests.js',
     'server.js',
     'start-neurosol.cmd'
